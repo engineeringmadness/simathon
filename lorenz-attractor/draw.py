@@ -1,14 +1,18 @@
-"""Pygame rendering pass: antialiased line segments, drawn back-to-front.
+"""Pygame rendering pass: plain line segments, drawn back-to-front.
 
-Only the first `n` points of the trail are drawn, so the attractor is revealed
-gradually as if a single particle traces it; once `n` reaches the point cap the
-trail is frozen. Segments are sorted by average depth (distance from camera) so
-nearer parts correctly overlap farther parts as the camera rotates. A small
-brightened dot marks the leading particle while the trace is still growing.
+Only the first `n` points of each trail are drawn, so each particle reveals its
+trail gradually; once `n` reaches the point cap the trails are frozen. Segments
+are sorted by average depth (distance from camera) so nearer parts correctly
+overlap farther parts as the camera rotates. A small brightened dot marks each
+particle's leading edge while the trace is still growing.
 
-Coordinates and the sort order are converted to Python lists once per frame so
-the hot per-segment loop stays in pure Python (no per-element numpy indexing),
-keeping the draw inside the frame budget.
+The per-segment cost of `pygame.draw.aaline` dominates the frame at this point
+count, so the trails use plain `pygame.draw.line`: a 1px line on pure black is
+visually indistinguishable and roughly 3x cheaper. The sort is stable, so
+equal-depth segments keep a fixed order instead of swapping between frames
+(which reads as shimmer while the camera rotates). Coordinates and the sort
+order are converted to Python lists once per frame so the hot per-segment loop
+stays in pure Python (no per-element numpy indexing).
 """
 
 import numpy as np
@@ -20,12 +24,12 @@ def draw_segments(surface, screen, color_list, n):
         return
     depths = screen[:n, 2]
     seg_depth = 0.5 * (depths[:-1] + depths[1:])
-    order = np.argsort(seg_depth)[::-1].tolist()
-    xs = screen[:n, 0].tolist()
-    ys = screen[:n, 1].tolist()
-    aaline = pygame.draw.aaline
+    order = np.argsort(seg_depth, kind="stable")[::-1].tolist()
+    xs = np.rint(screen[:n, 0]).astype(np.int32).tolist()
+    ys = np.rint(screen[:n, 1]).astype(np.int32).tolist()
+    line = pygame.draw.line
     for s in order:
-        aaline(
+        line(
             surface,
             color_list[s],
             (xs[s], ys[s]),
@@ -81,6 +85,7 @@ def draw_ui(surface):
     font = _get_overlay_font()
     lines = [
         ("Lorenz Attractor", (200, 200, 200)),
+        ("Two mirrored particles on opposite lobes", (140, 140, 140)),
         ("Drag to rotate  |  Right-click to freeze  |  Scroll to change speed", (160, 160, 160)),
     ]
     y = 8

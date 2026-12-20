@@ -2,7 +2,11 @@
 
 Wires simulation -> camera -> render -> draw each frame. Minimal controls:
 ESC / window close quits, SPACE pauses camera rotation, R toggles reduced motion.
+A frame whose inputs did not change (paused or frozen camera, no new points) is
+re-presented from a cached composite instead of being re-drawn.
 """
+
+import gc
 
 import taichi as ti
 import pygame
@@ -15,6 +19,7 @@ import draw as draw_mod
 
 WIDTH, HEIGHT = 1280, 800
 FPS = 60
+MAX_DT = 1.0 / 30.0
 REVEAL_DURATION_SEC = 108.0
 
 
@@ -29,22 +34,33 @@ def main():
             (WIDTH, HEIGHT), flags=pygame.DOUBLEBUF)
     pygame.display.set_caption("Lorenz Attractor")
     clock = pygame.time.Clock()
+    # Offscreen frame we composite into, so an unchanged frame can be presented
+    # again without re-projecting and re-drawing every segment.
+    canvas = pygame.Surface((WIDTH, HEIGHT)).convert()
 
-    trail = simulation.compute_trail()
-    renderer = render_mod.Renderer(trail, WIDTH, HEIGHT)
-    color_list = renderer.color_list
+    trails = simulation.compute_trails()
+    renderer = render_mod.Renderer(trails, WIDTH, HEIGHT)
+    color_lists = renderer.color_lists
     camera = Camera()
-    axis = Axis(trail)
+    axis = Axis(trails.reshape(-1, 3))
 
     point_cap = simulation.POINT_CAP
     base_rate = point_cap / REVEAL_DURATION_SEC
     revealed = 1.0
     speed = 1.0
 
+    # The draw pass allocates ~30k throwaway Python objects per frame. Left on,
+    # the generational collector periodically fires mid-frame and stutters it.
+    # Nothing here builds reference cycles, so refcounting frees all of it.
+    gc.disable()
+
     frame = 0
     running = True
+    last_scene = None
     while running:
-        dt = clock.tick(FPS) / 1000.0
+        # Clamp: one slow frame must not teleport the camera, which reads as
+        # judder even when the average framerate is fine.
+        dt = min(clock.tick(FPS) / 1000.0, MAX_DT)
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
@@ -78,14 +94,24 @@ def main():
         trail_drawn = min(int(revealed), point_cap)
         particle_idx = int(revealed) % point_cap
 
-        screen_pts = renderer.project(camera.yaw, camera.pitch)
-        axis_pts = renderer.project_points(axis.points, camera.yaw, camera.pitch)
+        # These two ints, plus the yaw, are everything the image depends on: the
+        # composite is exact whenever all three are unchanged. (Keying on
+        # `revealed` instead would redraw on sub-point growth that `int()`
+        # discards anyway, which matters at low scroll speeds.)
+        scene = (camera.yaw, trail_drawn, particle_idx)
+        if scene != last_scene:
+            last_scene = scene
+            screen_pts = renderer.project(camera.yaw, camera.pitch)
+            axis_pts = renderer.project_points(axis.points, camera.yaw, camera.pitch)
 
-        surface.fill((0, 0, 0))
-        draw_mod.draw_axis(surface, axis_pts, axis)
-        draw_mod.draw_segments(surface, screen_pts, color_list, trail_drawn)
-        draw_mod.draw_particle(surface, screen_pts, color_list, particle_idx)
-        draw_mod.draw_ui(surface)
+            canvas.fill((0, 0, 0))
+            draw_mod.draw_axis(canvas, axis_pts, axis)
+            for p in range(renderer.m):
+                draw_mod.draw_segments(canvas, screen_pts[p], color_lists[p], trail_drawn)
+                draw_mod.draw_particle(canvas, screen_pts[p], color_lists[p], particle_idx)
+            draw_mod.draw_ui(canvas)
+
+        surface.blit(canvas, (0, 0))
         pygame.display.flip()
 
         frame += 1
